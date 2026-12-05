@@ -11,6 +11,9 @@
 
 namespace AetherSDR {
 using Kind = OmPower::EventKind;
+namespace {
+constexpr qint64 kCommandResponseTimeoutMs = 10000;
+}
 
 OmPowerConnection::OmPowerConnection(QObject* parent) : QObject(parent)
 {
@@ -55,9 +58,10 @@ OmPowerConnection::OmPowerConnection(QObject* parent) : QObject(parent)
         emit statusUpdated();
     });
     connect(&m_watchdog, &QTimer::timeout, this, [this] {
-        if (m_commandPending && m_commandAge.isValid() && m_commandAge.elapsed() >= 5000) {
+        if (m_commandPending && m_commandAge.isValid() && m_commandAge.elapsed() >= kCommandResponseTimeoutMs) {
             m_commandTimedOut = true;
         }
+        retryPendingMode();
         if (isConnected()) emit statusUpdated();
     });
     m_watchdog.start(200);
@@ -193,6 +197,8 @@ void OmPowerConnection::scheduleRetry()
 void OmPowerConnection::resetSession()
 {
     ++m_sessionGeneration;
+    m_modeAttempts = 0;
+    m_modeRetryCancelled = true;
     if (m_commandPending) {
         m_commandInterrupted = true;
         m_interruptedHost = m_host;
@@ -216,6 +222,9 @@ void OmPowerConnection::resetSession()
 
 void OmPowerConnection::setRadioState(RadioState state)
 {
+    if (state != RadioState::Receive) {
+        m_modeRetryCancelled = true;
+    }
     m_radio = state;
     m_radioAge.start();
     emit statusUpdated();
@@ -235,11 +244,17 @@ void OmPowerConnection::acceptEvent(const OmPower::Event& event)
 {
     switch (event.kind) {
     case Kind::PowerSample:
+        if (event.value != 0) {
+            m_modeRetryCancelled = true;
+        }
         m_power = event.value;
         m_powerAge.start();
         break;
     case Kind::WarmingUp: case Kind::StandbyUnavailable: case Kind::StandbyReady:
     case Kind::Operate: case Kind::FatalFault:
+        if (event.kind != Kind::StandbyReady && event.kind != Kind::Operate) {
+            m_modeRetryCancelled = true;
+        }
         m_mode = event.kind;
         m_powerState = PowerState::On;
         m_modeAge.start();
@@ -261,18 +276,20 @@ void OmPowerConnection::acceptEvent(const OmPower::Event& event)
         m_fault = event.value;
         m_faultAge.start();
         if (event.value != 0) {
+            m_modeRetryCancelled = true;
             m_faultLatched = true;
             m_resetAcknowledged = false;
-        } else if (m_resetAcknowledged && m_pendingCommand == Command::ResetFault && m_commandAge.isValid() && !m_commandTimedOut && m_commandAge.elapsed() < 5000 && modeFresh() && (m_mode == Kind::StandbyReady || m_mode == Kind::Operate)) {
+        } else if (m_resetAcknowledged && m_pendingCommand == Command::ResetFault && m_commandAge.isValid() && !m_commandTimedOut && m_commandAge.elapsed() < kCommandResponseTimeoutMs && modeFresh() && (m_mode == Kind::StandbyReady || m_mode == Kind::Operate)) {
             m_faultLatched = false;
             completePendingCommand();
             m_resetAcknowledged = false;
         }
         break;
     case Kind::ResetAcknowledged:
-        m_resetAcknowledged = m_commandPending && m_pendingCommand == Command::ResetFault && m_commandAge.isValid() && !m_commandTimedOut && m_commandAge.elapsed() < 5000;
+        m_resetAcknowledged = m_commandPending && m_pendingCommand == Command::ResetFault && m_commandAge.isValid() && !m_commandTimedOut && m_commandAge.elapsed() < kCommandResponseTimeoutMs;
         break;
     case Kind::PowerOnAcknowledged: case Kind::PowerOffAcknowledged:
+        m_modeRetryCancelled = true;
         m_lastPowerAcknowledgement = event.kind;
         if (m_pendingCommand == Command::PowerOff && event.kind == Kind::PowerOffAcknowledged) {
             completePendingCommand();
@@ -286,9 +303,46 @@ void OmPowerConnection::acceptEvent(const OmPower::Event& event)
     }
 }
 
+void OmPowerConnection::retryPendingMode()
+{
+    if (!m_commandPending || m_commandTimedOut || m_modeRetryCancelled
+        || !m_commandAge.isValid() || m_modeAttempts >= 3
+        || (m_pendingCommand != Command::Standby && m_pendingCommand != Command::Operate)) {
+        return;
+    }
+    if (!isConnected() || currentRadioState() != RadioState::Receive
+        || m_commandStorageError || m_commandInterrupted || m_faultLatched
+        || !m_commandStateLock || !m_commandStateLock->isLocked()) {
+        m_modeRetryCancelled = true;
+        return;
+    }
+    const auto age = m_commandAge.elapsed();
+    if (age >= kCommandResponseTimeoutMs || age < 3000 * m_modeAttempts) {
+        return;
+    }
+    // Never queue a retry behind unread telemetry or outstanding socket bytes.
+    const bool standby = m_pendingCommand == Command::Standby;
+    if (!fresh(m_modeAge, 1000) || !fresh(m_powerAge, 1000) || m_power != 0
+        || !fresh(m_faultAge, 1000) || m_fault != 0
+        || m_mode != (standby ? Kind::Operate : Kind::StandbyReady)
+        || m_socket.bytesAvailable() != 0 || m_socket.bytesToWrite() != 0) {
+        m_modeRetryCancelled = true;
+        return;
+    }
+    // Same persisted operator request, same socket; never restart the deadline.
+    // A write failure leaves the existing uncertainty marker intact.
+    ++m_modeAttempts;
+    const char byte = standby ? 'S' : 'O';
+    if (m_socket.write(&byte, 1) != 1) {
+        m_modeRetryCancelled = true;
+    }
+    m_power.reset();
+    m_powerAge.invalidate();
+}
+
 void OmPowerConnection::completePendingCommand()
 {
-    if (!m_commandPending || !m_commandAge.isValid() || m_commandTimedOut || m_commandAge.elapsed() >= 5000) return;
+    if (!m_commandPending || !m_commandAge.isValid() || m_commandTimedOut || m_commandAge.elapsed() >= kCommandResponseTimeoutMs) return;
     if (!persistCommandState(false)) return;
     m_commandPending = false;
     m_pendingCommand.reset();
@@ -297,16 +351,40 @@ void OmPowerConnection::completePendingCommand()
 
 bool OmPowerConnection::canAcknowledgeInterruptedCommand() const
 {
-    return m_commandInterrupted && !m_commandStorageError && isConnected() && m_host == m_interruptedHost && m_port == m_interruptedPort
-        && currentRadioState() == RadioState::Receive
-        && modeFresh() && fresh(m_powerAge, 1000) && m_power == 0
-        && !m_commandPending && m_socket.bytesToWrite() == 0;
+    if (m_commandStorageError || !isConnected() || !m_commandStateLock
+        || !m_commandStateLock->isLocked() || currentRadioState() != RadioState::Receive
+        || !modeFresh() || !fresh(m_powerAge, 1000) || m_power != 0
+        || m_socket.bytesToWrite() != 0) {
+        return false;
+    }
+    if (m_commandInterrupted) {
+        return m_host == m_interruptedHost && m_port == m_interruptedPort
+            && !m_commandPending;
+    }
+    // Mode requests have no transaction identifier. A timeout is not success.
+    // Permit explicit acknowledgement in the same session only after new,
+    // stable-mode and zero-output telemetry following the deadline. No replay.
+    if (!m_commandPending || !m_commandTimedOut || !m_commandAge.isValid()
+        || (m_pendingCommand != Command::Standby && m_pendingCommand != Command::Operate)
+        || (m_mode != Kind::StandbyReady && m_mode != Kind::Operate)
+        || !fresh(m_modeAge, 1000)) {
+        return false;
+    }
+    const auto sinceDeadline = m_commandAge.elapsed() - kCommandResponseTimeoutMs;
+    return sinceDeadline >= 0 && m_modeAge.elapsed() <= sinceDeadline
+        && m_powerAge.elapsed() <= sinceDeadline;
 }
 
 bool OmPowerConnection::acknowledgeInterruptedCommand()
 {
     if (!canAcknowledgeInterruptedCommand()) return false;
     if (!persistCommandState(false)) { emit statusUpdated(); return false; }
+    // Acknowledgement clears uncertainty, not a hardware fault or a proof
+    // of command success. It never writes an amplifier command.
+    m_commandPending = false;
+    m_pendingCommand.reset();
+    m_commandAge.invalidate();
+    m_commandTimedOut = false;
     m_commandInterrupted = false;
     m_interruptedHost.clear();
     m_interruptedPort = 0;
@@ -348,7 +426,7 @@ bool OmPowerConnection::sendCommand(Command command, bool powerOnConfirmed)
     case Command::ResetFault: byte = 'R'; break;
     default: return false;
     }
-    // One outstanding command; no automatic retry or replay.
+    // One outstanding command; bounded same-session mode retries only.
     // Persist before touching the wire. A failed write must never authorize a retry.
     m_pendingCommand = command;
     if (!persistCommandState(true)) {
@@ -370,6 +448,8 @@ bool OmPowerConnection::sendCommand(Command command, bool powerOnConfirmed)
     if (command == Command::PowerOn || command == Command::PowerOff) m_lastPowerAcknowledgement.reset();
     m_commandAge.start();
     m_commandTimedOut = false;
+    m_modeAttempts = 1;
+    m_modeRetryCancelled = m_faultLatched || (command != Command::Standby && command != Command::Operate);
     const bool accepted = m_socket.write(&byte, 1) == 1;
     if (!accepted) {
         m_commandInterrupted = true;

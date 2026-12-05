@@ -11,7 +11,7 @@
 
 namespace AetherSDR {
 
-// Passive TCP telemetry; no radio keying or automatic command replay.
+// Passive TCP telemetry; no radio keying or command replay across sessions.
 class OmPowerConnection : public QObject {
     Q_OBJECT
 public:
@@ -58,6 +58,7 @@ private:
     void resetSession();
     void acceptEvent(const OmPower::Event& event);
     void completePendingCommand();
+    void retryPendingMode();
     bool persistCommandState(bool pending);
     void restoreCommandState();
     static bool fresh(const QElapsedTimer& age, qint64 limit);
@@ -79,6 +80,8 @@ private:
     std::optional<Command> m_pendingCommand;
     QElapsedTimer m_commandAge;
     bool m_commandTimedOut = false;
+    int m_modeAttempts = 0;
+    bool m_modeRetryCancelled = true;
     bool m_commandInterrupted = false;
     QString m_commandStatePath;
     QString m_interruptedHost;

@@ -159,6 +159,10 @@ int main(int argc, char** argv)
     check(connection.sendCommand(Cmd::Standby), "Standby timeout test accepted");
     check(until([&] { return second->bytesAvailable() == 1; }) && second->readAll() == "S", "Exactly one byte before timeout");
     pump(5500);
+    check(connection.commandPending() && !connection.commandTimedOut(), "Command still pending after former five-second deadline");
+    check(second->bytesAvailable() == 0, "No automatic retry before ten-second deadline");
+    pump(5000);
+    check(connection.commandTimedOut(), "Ten-second response deadline reached");
     check(second->bytesAvailable() == 0, "No automatic retry after timeout");
     connection.setRadioState(Radio::Receive);
     second->write(QByteArray::fromHex("804f30"));
@@ -178,7 +182,88 @@ int main(int argc, char** argv)
     check(until([&] { return connection.powerState() == OmPowerConnection::PowerState::On; }), "Warm-up confirms active amplifier");
     check(allBlocked(connection), "Timed-out session remains blocked after power events");
 
+    // Explicit mode-timeout recovery without disconnecting or sending anything.
+    connection.setRadioState(Radio::Receive);
+    check(!connection.canAcknowledgeInterruptedCommand(), "Warm-up blocks same-session timeout recovery");
+    second->write(QByteArray::fromHex("814f30"));
+    check(until([&] { return connection.rawPower() == 1; }), "Timeout recovery nonzero power received");
+    check(!connection.acknowledgeInterruptedCommand(), "Nonzero output blocks timeout recovery");
+    second->write(QByteArray::fromHex("804f30"));
+    check(until([&] { return connection.rawPower() == 0 && connection.lastMode() == Kind::Operate; }), "Timeout recovery fresh operate telemetry");
+    connection.setRadioState(Radio::Transmit);
+    check(!connection.acknowledgeInterruptedCommand(), "TX blocks same-session timeout recovery");
+    connection.setRadioState(Radio::Tune);
+    check(!connection.acknowledgeInterruptedCommand(), "Tune blocks same-session timeout recovery");
+    connection.setRadioState(Radio::Receive);
+    pump(1200);
+    connection.setRadioState(Radio::Receive);
+    check(!connection.acknowledgeInterruptedCommand(), "Stale telemetry blocks timeout recovery");
+    second->write(QByteArray::fromHex("814f30"));
+    check(until([&] { return connection.rawPower() == 1; }), "Fresh nonzero sample before recovery");
+    second->write(QByteArray::fromHex("804f30"));
+    check(until([&] { return connection.rawPower() == 0; }), "Fresh zero sample before recovery");
+    pump(50);
+    connection.setRadioState(Radio::Receive);
+    const auto recoveryGeneration = connection.sessionGeneration();
+    check(connection.canAcknowledgeInterruptedCommand(), "Fresh RX and mode allow explicit timeout recovery");
+    check(connection.acknowledgeInterruptedCommand(), "Same-session mode timeout acknowledged");
+    check(!connection.commandPending() && !connection.commandTimedOut() && !connection.commandInterrupted(), "Timeout uncertainty cleared by operator");
+    check(connection.sessionGeneration() == recoveryGeneration && connection.isConnected(), "Recovery preserves TCP session");
+    pump(50);
+    check(second->bytesAvailable() == 0, "Recovery sends no amplifier command");
+    check(connection.commandAvailable(Cmd::Standby), "Manual standby available after timeout recovery");
+    check(connection.sendCommand(Cmd::Standby), "Manual standby retry accepted");
+    check(until([&] { return second->bytesAvailable() == 1; }) && second->readAll() == "S", "Exactly one manual retry byte");
+    second->write(QByteArray::fromHex("805330"));
+    check(until([&] { return !connection.commandPending(); }), "Manual retry completes with standby readback");
+
     connection.disconnectNetwork();
+    // Loopback only: maintain fresh telemetry while testing bounded retries.
+    for (int scenario = 0; scenario < 4; ++scenario) {
+        OmPowerConnection retryConnection;
+        retryConnection.setCommandStatePath(storage.filePath(QStringLiteral("retry-%1.json").arg(scenario)));
+        retryConnection.connectNetwork(QStringLiteral("127.0.0.1"), server.serverPort());
+        if (!until([&] { return retryConnection.isConnected() && server.hasPendingConnections(); })) return 1;
+        auto* retryPeer = server.nextPendingConnection();
+        const bool standby = scenario == 0;
+        const auto initial = QByteArray::fromHex(standby ? "804f30" : "805330");
+        const auto target = QByteArray::fromHex(standby ? "805330" : "804f30");
+        const QByteArray expected = standby ? "S" : "O";
+        retryPeer->write(initial);
+        pump(100);
+        retryConnection.setRadioState(Radio::Receive);
+        check(retryConnection.sendCommand(standby ? Cmd::Standby : Cmd::Operate), "Mode retry test request accepted");
+        check(until([&] { return retryPeer->bytesAvailable() == 1; }) && retryPeer->readAll() == expected, "Mode retry initial byte");
+        QElapsedTimer elapsed;
+        elapsed.start();
+        QByteArray retries;
+        bool cancelled = false;
+        bool confirmed = false;
+        while (elapsed.elapsed() < 7100) {
+            if (!cancelled && elapsed.elapsed() >= 1000 && scenario >= 2) {
+                retryConnection.setRadioState(scenario == 2 ? Radio::Transmit : Radio::Tune);
+                cancelled = true;
+            }
+            retryConnection.setRadioState(Radio::Receive);
+            retryPeer->write(confirmed ? target : initial);
+            pump(80);
+            retries += retryPeer->readAll();
+            if (scenario == 1 && !confirmed && !retries.isEmpty()) {
+                confirmed = true;
+                retryPeer->write(target);
+                pump(100);
+            }
+        }
+        if (scenario == 0) {
+            check(retries == expected + expected, "Standby sends exactly two bounded retries");
+            check(retryConnection.commandPending(), "Retries do not complete unanswered request");
+        } else if (scenario == 1) {
+            check(retries == expected && !retryConnection.commandPending(), "Operate confirmation stops further retries");
+        } else {
+            check(retries.isEmpty(), "TX or tune permanently cancels retries even after RX returns");
+        }
+        retryConnection.disconnectNetwork();
+    }
     OmPowerConnection powerConnection;
     powerConnection.setCommandStatePath(storage.filePath(QStringLiteral("power.json")));
     powerConnection.connectNetwork(QStringLiteral("127.0.0.1"), server.serverPort());
