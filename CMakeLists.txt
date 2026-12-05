@@ -1541,6 +1541,7 @@ set(GUI_SOURCES
     src/gui/VkampApplet.cpp
     src/gui/Kpa1500Applet.cpp
     src/gui/RfkitApplet.cpp
+    src/gui/OmPowerApplet.cpp
     src/gui/LpMeterApplet.cpp
     src/gui/Ctr2ProxyPanel.cpp
     src/gui/FirmwareInstallDialog.cpp

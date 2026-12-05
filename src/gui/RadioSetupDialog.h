@@ -40,6 +40,7 @@ class SpeConnection;
 class VkampConnection;
 class Kpa1500Connection;
 class RfkitConnection;
+class OmPowerConnection;
 class Kpa500Connection;
 class Kat500Model;
 class Kxpa100Model;
@@ -68,7 +69,8 @@ public:
                               Kat500Model* kat500 = nullptr,
                               Kxpa100Model* kxpa100 = nullptr,
                               RfkitConnection* rfkit = nullptr,
-                              MicrohamTrioModel* trio = nullptr);
+                              MicrohamTrioModel* trio = nullptr,
+                              OmPowerConnection* omPower = nullptr);
     void selectTab(const QString& tabName);
     void done(int result) override;
     // Like selectTab("Serial & Controllers"), but also scrolls the page so
@@ -230,6 +232,7 @@ private:
                            const std::shared_ptr<QVector<std::function<void()>>>& pageReseeds);
     void buildKpa1500Device(PeripheralDeviceUi& ui, QWidget* stackParent,
                             const std::function<void()>& refresh);
+    void buildOmPowerDevice(PeripheralDeviceUi& ui, QWidget* stackParent, const std::function<void()>& refresh);
     void buildRfkitDevice(PeripheralDeviceUi& ui, QWidget* stackParent,
                           const std::function<void()>& refresh);
     void buildTrioDevice(PeripheralDeviceUi& ui, QWidget* stackParent,
@@ -275,6 +278,7 @@ private:
     LpMeterConnection* m_lpMeter{nullptr};
     Kpa1500Connection* m_kpa1500{nullptr};
     RfkitConnection* m_rfkit{nullptr};
+    OmPowerConnection* m_omPower{nullptr};
     Kpa500Connection* m_kpa500{nullptr};
     Kat500Model* m_kat500{nullptr};
     Kxpa100Model* m_kxpa100{nullptr};

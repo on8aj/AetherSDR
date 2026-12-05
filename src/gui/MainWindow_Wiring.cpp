@@ -1,3 +1,9 @@
+#include <QFile>
+#include <QPushButton>
+#include <QLayout>
+#include <QMessageBox>
+#include <QFileInfo>
+#include <QDir>
 // MainWindow_Wiring.cpp — wiring for dynamically created radio-facing objects:
 // wirePanadapter() (~70 connects per pan), wireVfoWidget(),
 // wireAetherDspWidget(), onSliceAdded()/onSliceRemoved(), and
@@ -55,6 +61,7 @@
 #include "VkampApplet.h"
 #include "Kpa1500Applet.h"
 #include "RfkitApplet.h"
+#include "OmPowerApplet.h"
 #include "LpMeterApplet.h"
 #include "Kpa500Applet.h"
 #include "Kat500Applet.h"
@@ -7109,6 +7116,7 @@ void MainWindow::wireMeters()
         m_vkampConn.setAutoReconnect(ar);
         m_kpa1500Conn.setAutoReconnect(ar);
         m_rfkitConn.setAutoReconnect(ar);
+        m_omPowerConn.setAutoReconnect(ar);
         m_trioModel.setAutoReconnect(ar);
         m_lpMeterConn.setAutoReconnect(ar);
         m_kpa500Conn.setAutoReconnect(
@@ -7933,6 +7941,249 @@ void MainWindow::wireMeters()
     // has no keying endpoint), and any control of the operational interface or
     // the tuner (the former can cut the amp off from its radio; the latter is
     // read-only in the API).
+    // OM Power: read-only telemetry integration.
+    auto updateOmPowerRadioState = [this](bool heartbeat) {
+        using State = OmPowerConnection::RadioState;
+        const auto& tx = m_radioModel.transmitModel();
+        State state = State::Unknown;
+        if (m_radioModel.isConnected()) {
+            if (tx.isTuning()) state = State::Tune;
+            else if (tx.isTransmitting() || m_radioModel.isRadioTransmitting()) state = State::Transmit;
+            else if (heartbeat && m_radioModel.amplifierControlRxReady()) state = State::Receive;
+        }
+        m_omPowerConn.setRadioState(state);
+    };
+    connect(&m_radioModel.transmitModel(), &TransmitModel::moxChanged, this, [updateOmPowerRadioState]() { updateOmPowerRadioState(false); });
+    connect(&m_radioModel.transmitModel(), &TransmitModel::tuneChanged, this, [updateOmPowerRadioState]() { updateOmPowerRadioState(false); });
+    connect(&m_radioModel.transmitModel(), &TransmitModel::transmittingChanged, this, [updateOmPowerRadioState]() { updateOmPowerRadioState(false); });
+    connect(&m_radioModel, &RadioModel::radioTransmittingChanged, this, [updateOmPowerRadioState]() { updateOmPowerRadioState(false); });
+    connect(&m_radioModel, &RadioModel::connectionStateChanged, this, [updateOmPowerRadioState]() { updateOmPowerRadioState(false); });
+    connect(&m_omPowerConn, &OmPowerConnection::connected, this, [updateOmPowerRadioState]() { updateOmPowerRadioState(false); });
+    connect(&m_radioModel, &RadioModel::pingReceived, this, [updateOmPowerRadioState]() { updateOmPowerRadioState(true); });
+    connect(&m_radioModel, &RadioModel::backendRebuilt, this, [this]() { m_omPowerConn.setRadioState(OmPowerConnection::RadioState::Unknown); });
+    updateOmPowerRadioState(false);
+
+    const QString omPowerSettingsPath = AppSettings::instance().filePath();
+    if (!omPowerSettingsPath.isEmpty()) {
+        m_omPowerConn.setCommandStatePath(QDir(QFileInfo(omPowerSettingsPath).absolutePath()).filePath(QStringLiteral("om-power-command-state.json")));
+    }
+    constexpr bool omPowerLiveEnabled = true;
+    // Direct operator commands; no automatic replay on reconnect.
+    struct OmPowerLivePermit {
+        bool auditError = false;
+        quint64 generation = 0;
+        quint64 nextAttempt = 0;
+        QString auditPath;
+        QString lastObserved;
+    };
+    const auto omPermit = std::make_shared<OmPowerLivePermit>();
+    if (!omPowerSettingsPath.isEmpty()) {
+        omPermit->auditPath = QDir(QFileInfo(omPowerSettingsPath).absolutePath())
+            .filePath(QStringLiteral("om-power-live-audit.log"));
+    }
+    auto omAudit = [omPermit](const QString& message) {
+        if (omPermit->auditError) return false;
+        QFile file(omPermit->auditPath);
+        const QByteArray bytes = (QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs)
+            + QStringLiteral(" LIVE CONTROL ") + message + QLatin1Char('\n')).toUtf8();
+        // Bound storage growth: do not silently truncate or lose records.
+        if (omPermit->auditPath.isEmpty() || !file.open(QIODevice::WriteOnly | QIODevice::Append)
+            || file.size() > 10 * 1024 * 1024 || file.write(bytes) != bytes.size() || !file.flush()) {
+            omPermit->auditError = true;
+            ++omPermit->generation;
+            return false;
+        }
+        return true;
+    };
+    omAudit(QStringLiteral("START - direct operator button requests"));
+    auto omReady = [this, omPermit]() {
+        using State = OmPowerConnection::RadioState;
+        if (omPermit->auditError || !m_omPowerConn.isConnected()
+            || !m_radioModel.amplifierControlRxReady()
+            || m_omPowerConn.currentRadioState() != State::Receive
+            || m_omPowerConn.commandStorageError() || m_omPowerConn.commandInterrupted()
+            || m_omPowerConn.commandTimedOut() || m_omPowerConn.commandPending()) return false;
+        const auto raw = m_omPowerConn.rawPower();
+        // An unknown inactive amplifier is NOT proven off. The existing
+        // POWER ON is only requested by an explicit operator button click.
+        if (!m_omPowerConn.lastMode().has_value() && !raw.has_value()) return true;
+        return m_omPowerConn.modeFresh() && raw.has_value() && *raw == 0;
+    };
+    auto refreshOmPower = [this, omPowerLiveEnabled, omPermit, omAudit, omReady]() {
+        const auto mode = m_omPowerConn.lastMode();
+        const QString observed = QStringLiteral("session=%1 link=%2 radio=%3 mode=%4 fresh=%5 rawAvailable=%6 zero=%7 fault=%8 uncertain=%9")
+            .arg(m_omPowerConn.sessionGeneration()).arg(m_omPowerConn.isConnected())
+            .arg(int(m_omPowerConn.currentRadioState())).arg(mode ? int(*mode) : -1)
+            .arg(m_omPowerConn.modeFresh()).arg(m_omPowerConn.rawPower().has_value())
+            .arg(m_omPowerConn.rawPower() == 0).arg(m_omPowerConn.faultLatched())
+            .arg(m_omPowerConn.commandInterrupted() || m_omPowerConn.commandTimedOut() || m_omPowerConn.commandStorageError());
+        if (observed != omPermit->lastObserved) {
+            ++omPermit->generation;
+            omPermit->lastObserved = observed;
+            omAudit(QStringLiteral("OBSERVED ") + observed);
+        }
+        m_appletPanel->omPowerApplet()->setSnapshot(
+            m_omPowerConn.isConnected(), m_omPowerConn.rawPower(),
+            m_omPowerConn.lastMode(), m_omPowerConn.modeFresh(),
+            m_omPowerConn.faultLatched());
+        using State = OmPowerConnection::RadioState;
+        QString safety;
+        switch (m_omPowerConn.currentRadioState()) {
+        case State::Receive: safety.clear(); break;
+        case State::Transmit: safety.clear(); break;
+        case State::Tune: safety.clear(); break;
+        default: safety.clear(); break;
+        }
+        m_appletPanel->omPowerApplet()->setRadioSafety(safety, m_omPowerConn.currentRadioState() == State::Receive ? 1 : (m_omPowerConn.currentRadioState() == State::Unknown ? 0 : 2));
+
+        using OmCmd = OmPowerConnection::Command;
+        auto* applet = m_appletPanel->omPowerApplet();
+        const bool modeTimeout = m_omPowerConn.commandTimedOut()
+            && (m_omPowerConn.pendingCommand() == OmCmd::Standby
+                || m_omPowerConn.pendingCommand() == OmCmd::Operate);
+        QString commandStatus;
+        if (omPermit->auditError) {
+            commandStatus = tr("LIVE CONTROL AUDIT ERROR - CONTROL BLOCKED");
+        } else if (m_omPowerConn.commandStorageError()) {
+            commandStatus = tr("COMMAND STORAGE ERROR - CONTROL BLOCKED");
+        } else if (m_omPowerConn.commandInterrupted()) {
+            commandStatus = tr("PREVIOUS COMMAND RESULT UNKNOWN - CONTROL BLOCKED");
+        } else if (m_omPowerConn.commandPending()) {
+            commandStatus = m_omPowerConn.commandTimedOut()
+                ? (modeTimeout ? tr("COMMAND TIMEOUT - CHECK MODE AND ACKNOWLEDGE")
+                               : tr("COMMAND TIMEOUT - RESULT UNKNOWN - RECOVER CONNECTION"))
+                : tr("COMMAND REQUESTED - WAITING FOR RESPONSE");
+        }
+        applet->setCommandStatus(commandStatus, omPermit->auditError || m_omPowerConn.commandTimedOut() || m_omPowerConn.commandInterrupted() || m_omPowerConn.commandStorageError());
+        const bool recoverTimeout = m_omPowerConn.commandTimedOut() && m_omPowerConn.isConnected()
+            && !m_omPowerConn.commandStorageError();
+        applet->setCommandAcknowledgement(m_omPowerConn.commandInterrupted() || recoverTimeout,
+            ((recoverTimeout && !modeTimeout) || m_omPowerConn.canAcknowledgeInterruptedCommand())
+                && m_radioModel.amplifierControlRxReady());
+        const bool allowed = omPowerLiveEnabled && omReady();
+        applet->setCommandEnabled(0, allowed && m_omPowerConn.commandAvailable(OmCmd::PowerOn, true));
+        applet->setCommandEnabled(1, allowed && m_omPowerConn.commandAvailable(OmCmd::PowerOff));
+        applet->setCommandEnabled(2, allowed && m_omPowerConn.commandAvailable(OmCmd::Standby));
+        applet->setCommandEnabled(3, allowed && m_omPowerConn.commandAvailable(OmCmd::Operate));
+        applet->setCommandEnabled(4, allowed && m_omPowerConn.commandAvailable(OmCmd::ResetFault));
+        const QString ip = PeripheralSettings::deviceString("OmPower", "ManualIp").trimmed();
+        const int port = PeripheralSettings::deviceInt("OmPower", "ManualPort", OmPower::kDefaultPort);
+        const bool configured = !ip.isEmpty() && port > 0 && port <= 65535;
+        applet->setConnectionControl(configured, m_omPowerConn.isConnected(), m_omPowerConn.connectionRequested());
+        m_appletPanel->setOmPowerVisible(configured || m_omPowerConn.connectionRequested());
+    };
+    connect(m_appletPanel->omPowerApplet(), &OmPowerApplet::commandRequested, this, [this, omPowerLiveEnabled, omPermit, omAudit, omReady, refreshOmPower](int index) {
+        if (!omPowerLiveEnabled || index < 0 || index >= 5) {
+            return;
+        }
+        using Cmd = OmPowerConnection::Command;
+        const Cmd commands[] = {Cmd::PowerOn, Cmd::PowerOff, Cmd::Standby, Cmd::Operate, Cmd::ResetFault};
+        const QString names[] = {QStringLiteral("POWER ON"), QStringLiteral("POWER OFF"), QStringLiteral("STANDBY"), QStringLiteral("OPERATE"), QStringLiteral("RESET FAULT")};
+        const QString name = names[index];
+        const QString id = QString::number(++omPermit->nextAttempt);
+        const auto permitGeneration = omPermit->generation;
+        const auto session = m_omPowerConn.sessionGeneration();
+        const Cmd command = commands[index];
+        auto finish = [&](const QString& result) {
+            const bool recorded = omAudit(QStringLiteral("RESULT id=") + id + QLatin1Char(' ') + result + QLatin1Char(' ') + name);
+            refreshOmPower();
+            return recorded;
+        };
+        if (!omAudit(QStringLiteral("ATTEMPT id=") + id + QLatin1Char(' ') + name)) { refreshOmPower(); return; }
+        if (!omReady() || !m_omPowerConn.commandAvailable(command, command == Cmd::PowerOn)) {
+            finish(QStringLiteral("BLOCKED BEFORE REQUEST"));
+            return;
+        }
+        // A direct click is the explicit operator request, not proof of RF inhibit.
+        const bool confirmed = command == Cmd::PowerOn;
+        const auto stillValid = [&]() {
+            return omPermit->generation == permitGeneration
+                && m_omPowerConn.sessionGeneration() == session
+                && omReady() && m_radioModel.amplifierControlRxReady()
+                && m_omPowerConn.currentRadioState() == OmPowerConnection::RadioState::Receive
+                && m_omPowerConn.commandAvailable(command, confirmed);
+        };
+        if (!stillValid()) { finish(QStringLiteral("BLOCKED BEFORE DISPATCH")); return; }
+        if (!omAudit(QStringLiteral("DISPATCH AUTHORIZED id=") + id + QLatin1Char(' ') + name)) {
+            refreshOmPower();
+            return;
+        }
+        if (!stillValid()) {
+            finish(QStringLiteral("BLOCKED BEFORE DISPATCH"));
+            return;
+        }
+        // Invalidate earlier request context before dispatch.
+        ++omPermit->generation;
+        const bool accepted = m_omPowerConn.sendCommand(command, confirmed);
+        finish(accepted ? QStringLiteral("REQUEST ACCEPTED - AWAIT READBACK")
+                        : QStringLiteral("REQUEST FAILED OR UNCERTAIN - CHECK STATUS"));
+    });
+    connect(m_appletPanel->omPowerApplet(), &OmPowerApplet::connectionToggleRequested, this, [this, refreshOmPower] {
+        if (m_omPowerConn.isConnected() || m_omPowerConn.connectionRequested()) {
+            m_omPowerConn.disconnectNetwork();
+        } else {
+            const QString ip = PeripheralSettings::deviceString("OmPower", "ManualIp").trimmed();
+            const int port = PeripheralSettings::deviceInt("OmPower", "ManualPort", OmPower::kDefaultPort);
+            if (!ip.isEmpty() && port > 0 && port <= 65535)
+                m_omPowerConn.connectNetwork(ip, static_cast<quint16>(port));
+        }
+        refreshOmPower();
+    });
+    connect(m_appletPanel->omPowerApplet(), &OmPowerApplet::acknowledgeCommandRequested, this, [this] {
+        // Mode timeouts support explicit same-session recovery with fresh RX
+        // telemetry. Power/reset uncertainty retains the reconnect procedure.
+        using Cmd = OmPowerConnection::Command;
+        const bool modeTimeout = m_omPowerConn.commandTimedOut()
+            && (m_omPowerConn.pendingCommand() == Cmd::Standby
+                || m_omPowerConn.pendingCommand() == Cmd::Operate);
+        if (m_omPowerConn.commandTimedOut() && !modeTimeout) {
+            if (!m_radioModel.amplifierControlRxReady() || !m_omPowerConn.isConnected()
+                || m_omPowerConn.commandStorageError()) {
+                return;
+            }
+            const QString ip = PeripheralSettings::deviceString("OmPower", "ManualIp").trimmed();
+            const int port = PeripheralSettings::deviceInt("OmPower", "ManualPort", OmPower::kDefaultPort);
+            if (ip.isEmpty() || port < 1 || port > 65535
+                || m_omPowerConn.description() != ip + QLatin1Char(58) + QString::number(port)) {
+                return;
+            }
+            m_omPowerConn.connectNetwork(ip, static_cast<quint16>(port));
+            return;
+        }
+        if (!m_radioModel.amplifierControlRxReady() || !m_omPowerConn.canAcknowledgeInterruptedCommand()) return;
+        const auto session = m_omPowerConn.sessionGeneration();
+        const auto answer = QMessageBox::question(this, tr("OM Power - Command status"), tr("The previous command result is unknown. Confirm that you have independently checked the actual amplifier state and that it is safe to resume control."), QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+        if (answer != QMessageBox::Yes) return;
+        if (session != m_omPowerConn.sessionGeneration()) return;
+        if (!m_radioModel.amplifierControlRxReady()) return;
+        if (!m_omPowerConn.canAcknowledgeInterruptedCommand()) return;
+        m_omPowerConn.acknowledgeInterruptedCommand();
+    });
+    connect(&m_omPowerConn, &OmPowerConnection::statusUpdated, this, refreshOmPower);
+    connect(&m_omPowerConn, &OmPowerConnection::connected, this, refreshOmPower);
+    connect(&m_omPowerConn, &OmPowerConnection::disconnected, this, refreshOmPower);
+    connect(&m_omPowerConn, &OmPowerConnection::connectionFailed, this, [refreshOmPower](const QString&) { refreshOmPower(); });
+    refreshOmPower();
+    auto clearOmPowerDrive = [this]() {
+        m_appletPanel->omPowerApplet()->setDrivePower({});
+    };
+    connect(&m_radioModel, &RadioModel::connectionStateChanged, this, clearOmPowerDrive);
+    {
+        const QString ip = PeripheralSettings::deviceString("OmPower", "ManualIp").trimmed();
+        const int port = PeripheralSettings::deviceInt("OmPower", "ManualPort", OmPower::kDefaultPort);
+        if (!ip.isEmpty() && port > 0 && port <= 65535) {
+            m_omPowerConn.connectNetwork(ip, static_cast<quint16>(port));
+            refreshOmPower();
+        }
+    }
+    connect(&m_radioModel.meterModel(), &MeterModel::txMetersChanged,
+            this, [this](float fwd, float, bool) {
+        if (m_radioModel.isConnected())
+            m_appletPanel->omPowerApplet()->setDrivePower(fwd);
+        else
+            m_appletPanel->omPowerApplet()->setDrivePower({});
+    });
+
     connect(&m_rfkitConn, &RfkitConnection::connected, this, [this]() {
         m_appletPanel->rfkitApplet()->setConnected(true);
         m_appletPanel->setRfkitVisible(true);

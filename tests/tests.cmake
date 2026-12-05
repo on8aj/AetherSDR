@@ -6526,6 +6526,24 @@ target_link_libraries(om_power_connection_test PRIVATE Qt6::Core Qt6::Network Qt
 add_test(NAME om_power_connection_test COMMAND om_power_connection_test)
 set_tests_properties(om_power_connection_test PROPERTIES TIMEOUT 120)
 
+add_executable(om_power_applet_preview
+    tests/om_power_applet_preview.cpp
+    src/gui/OmPowerApplet.cpp
+    src/gui/OmPowerApplet.h
+    src/gui/CanonSurface.cpp
+    src/gui/CanonSurface.h
+    $<TARGET_OBJECTS:aether_test_canon_window>
+    $<TARGET_OBJECTS:aether_test_drag_value_popup>
+    $<TARGET_OBJECTS:aether_test_theme_manager>
+    $<TARGET_OBJECTS:aether_test_theme_seed>
+    $<TARGET_OBJECTS:aether_test_settings>
+    $<TARGET_OBJECTS:aether_test_log_manager>
+    $<TARGET_OBJECTS:aether_test_async_log_writer>
+)
+target_include_directories(om_power_applet_preview PRIVATE src)
+target_link_libraries(om_power_applet_preview PRIVATE Qt6::Core Qt6::Gui Qt6::Widgets aether_sqlite3)
+set_target_properties(om_power_applet_preview PROPERTIES AUTOMOC ON)
+
 # RfkitConnection against a stub RF-KIT speaking HTTP on loopback -- the
 # transport behaviour the pure-codec test above can't reach: the GET /info
 # handshake, strictly serialized requests, command verbs and bodies, refusal of
@@ -13576,3 +13594,13 @@ target_include_directories(capped_download_retry_policy_test PRIVATE src)
 target_link_libraries(capped_download_retry_policy_test PRIVATE Qt6::Core Qt6::Network Qt6::Test)
 set_target_properties(capped_download_retry_policy_test PROPERTIES AUTOMOC ON)
 add_test(NAME capped_download_retry_policy_test COMMAND capped_download_retry_policy_test)
+
+# Test-only loopback simulator dependencies.
+if(TARGET om_power_applet_preview)
+    target_sources(om_power_applet_preview PRIVATE
+        "${CMAKE_SOURCE_DIR}/src/core/OmPowerConnection.cpp"
+        "${CMAKE_SOURCE_DIR}/src/core/OmPowerConnection.h"
+        "${CMAKE_SOURCE_DIR}/src/core/OmPowerProtocol.cpp"
+        "${CMAKE_SOURCE_DIR}/src/core/OmPowerProtocol.h")
+    target_link_libraries(om_power_applet_preview PRIVATE Qt6::Network)
+endif()
