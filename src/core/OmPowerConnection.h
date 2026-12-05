@@ -1,0 +1,90 @@
+#pragma once
+
+#include "OmPowerProtocol.h"
+#include <QObject>
+#include <QTcpSocket>
+#include <QTimer>
+#include <QElapsedTimer>
+#include <optional>
+#include <QLockFile>
+#include <memory>
+
+namespace AetherSDR {
+
+// Passive TCP telemetry; no radio keying or automatic command replay.
+class OmPowerConnection : public QObject {
+    Q_OBJECT
+public:
+    enum class RadioState { Unknown, Receive, Transmit, Tune };
+    enum class PowerState { Unknown, Off, On };
+    enum class Command { PowerOn, PowerOff, Standby, Operate, ResetFault };
+    explicit OmPowerConnection(QObject* parent = nullptr);
+    ~OmPowerConnection() override;
+    bool isConnected() const;
+    bool isConnecting() const { return m_socket.state() == QAbstractSocket::ConnectingState || m_socket.state() == QAbstractSocket::HostLookupState; }
+    bool connectionRequested() const { return m_wanted; }
+    quint64 sessionGeneration() const { return m_sessionGeneration; }
+    QString description() const { return m_host + QLatin1Char(58) + QString::number(m_port); }
+    void connectNetwork(const QString& host, quint16 port = OmPower::kDefaultPort);
+    void disconnectNetwork();
+    void setAutoReconnect(bool enabled);
+    // Caller must refresh authoritative radio state periodically, including RX.
+    void setRadioState(RadioState state);
+    RadioState currentRadioState() const { return fresh(m_radioAge, 2000) ? m_radio : RadioState::Unknown; }
+    std::optional<int> rawPower() const;
+    std::optional<OmPower::EventKind> lastMode() const { return m_mode; }
+    bool modeFresh() const;
+    bool faultLatched() const { return m_faultLatched; }
+    std::optional<OmPower::EventKind> lastPowerAcknowledgement() const { return isConnected() ? m_lastPowerAcknowledgement : std::nullopt; }
+    PowerState powerState() const { return isConnected() && modeFresh() ? m_powerState : PowerState::Unknown; }
+    bool commandPending() const { return m_commandPending; }
+    bool commandTimedOut() const { return m_commandTimedOut; }
+    bool commandInterrupted() const { return m_commandInterrupted; }
+    void setCommandStatePath(const QString& path);
+    bool commandStorageError() const { return m_commandStorageError; }
+    bool canAcknowledgeInterruptedCommand() const;
+    bool acknowledgeInterruptedCommand();
+    std::optional<Command> pendingCommand() const { return m_pendingCommand; }
+    bool commandAvailable(Command command, bool powerOnConfirmed = false) const;
+    bool sendCommand(Command command, bool powerOnConfirmed = false);
+signals:
+    void connected();
+    void disconnected();
+    void connectionFailed(const QString& error);
+    void statusUpdated();
+private:
+    void startAttempt();
+    void scheduleRetry();
+    void resetSession();
+    void acceptEvent(const OmPower::Event& event);
+    void completePendingCommand();
+    bool persistCommandState(bool pending);
+    void restoreCommandState();
+    static bool fresh(const QElapsedTimer& age, qint64 limit);
+    QTcpSocket m_socket;
+    QTimer m_retry, m_deadline, m_watchdog;
+    QString m_host;
+    quint16 m_port = OmPower::kDefaultPort;
+    bool m_wanted = false, m_autoReconnect = false;
+    quint64 m_sessionGeneration = 0;
+    RadioState m_radio = RadioState::Unknown;
+    PowerState m_powerState = PowerState::Unknown;
+    std::optional<OmPower::EventKind> m_lastPowerAcknowledgement;
+    QElapsedTimer m_radioAge, m_powerAge, m_modeAge, m_faultAge;
+    std::optional<int> m_power;
+    std::optional<OmPower::EventKind> m_mode;
+    std::optional<int> m_fault;
+    bool m_faultLatched = false, m_resetAcknowledged = false;
+    bool m_commandPending = false;
+    std::optional<Command> m_pendingCommand;
+    QElapsedTimer m_commandAge;
+    bool m_commandTimedOut = false;
+    bool m_commandInterrupted = false;
+    QString m_commandStatePath;
+    QString m_interruptedHost;
+    quint16 m_interruptedPort = 0;
+    std::unique_ptr<QLockFile> m_commandStateLock;
+    bool m_commandStorageError = true;
+};
+
+} // namespace AetherSDR

@@ -6520,6 +6520,12 @@ target_include_directories(om_power_protocol_test PRIVATE src)
 target_link_libraries(om_power_protocol_test PRIVATE Qt6::Core)
 add_test(NAME om_power_protocol_test COMMAND om_power_protocol_test)
 
+add_executable(om_power_connection_test tests/om_power_connection_test.cpp src/core/OmPowerConnection.cpp src/core/OmPowerConnection.h src/core/OmPowerProtocol.cpp)
+target_include_directories(om_power_connection_test PRIVATE src tests)
+target_link_libraries(om_power_connection_test PRIVATE Qt6::Core Qt6::Network Qt6::Test)
+add_test(NAME om_power_connection_test COMMAND om_power_connection_test)
+set_tests_properties(om_power_connection_test PROPERTIES TIMEOUT 120)
+
 # RfkitConnection against a stub RF-KIT speaking HTTP on loopback -- the
 # transport behaviour the pure-codec test above can't reach: the GET /info
 # handshake, strictly serialized requests, command verbs and bodies, refusal of
