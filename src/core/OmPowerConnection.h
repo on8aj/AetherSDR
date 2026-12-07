@@ -52,6 +52,8 @@ signals:
     void disconnected();
     void connectionFailed(const QString& error);
     void statusUpdated();
+    // Passive notification for each decoded power byte, including repeated values.
+    void powerSampleReceived(int raw);
 private:
     void startAttempt();
     void scheduleRetry();

@@ -8159,6 +8159,27 @@ void MainWindow::wireMeters()
         if (!m_omPowerConn.canAcknowledgeInterruptedCommand()) return;
         m_omPowerConn.acknowledgeInterruptedCommand();
     });
+    auto* omMeterApplet = m_appletPanel->omPowerApplet();
+    if (!omMeterApplet->restoreMeterConfiguration(AppSettings::instance().value(
+            "OmPowerMeterConfiguration", "").toString())) {
+        qWarning("OM Power: invalid meter configuration preserved; editing disabled");
+    }
+    connect(omMeterApplet, &OmPowerApplet::meterConfigurationChanged, this, [omMeterApplet] {
+        auto& store = AppSettings::instance();
+        const auto key = QStringLiteral("OmPowerMeterConfiguration");
+        const auto expected = omMeterApplet->meterConfiguration();
+        if (!store.storeWritable()) {
+            omMeterApplet->reportMeterConfigurationSaveFailure();
+            return;
+        }
+        store.setValue(key, expected);
+        store.save();
+        QString persisted;
+        if (!store.readAppRowFromDisk(key, persisted) || persisted != expected)
+            omMeterApplet->reportMeterConfigurationSaveFailure();
+    });
+    connect(&m_omPowerConn, &OmPowerConnection::powerSampleReceived,
+            m_appletPanel->omPowerApplet(), &OmPowerApplet::recordPowerSample);
     connect(&m_omPowerConn, &OmPowerConnection::statusUpdated, this, refreshOmPower);
     connect(&m_omPowerConn, &OmPowerConnection::connected, this, refreshOmPower);
     connect(&m_omPowerConn, &OmPowerConnection::disconnected, this, refreshOmPower);

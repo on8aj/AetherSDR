@@ -249,6 +249,7 @@ void OmPowerConnection::acceptEvent(const OmPower::Event& event)
         }
         m_power = event.value;
         m_powerAge.start();
+        emit powerSampleReceived(event.value);
         break;
     case Kind::WarmingUp: case Kind::StandbyUnavailable: case Kind::StandbyReady:
     case Kind::Operate: case Kind::FatalFault:

@@ -13604,3 +13604,27 @@ if(TARGET om_power_applet_preview)
         "${CMAKE_SOURCE_DIR}/src/core/OmPowerProtocol.h")
     target_link_libraries(om_power_applet_preview PRIVATE Qt6::Network)
 endif()
+
+
+# OM Power: pure C++ display calibration, CSV and receipt-time statistics.
+add_executable(om_power_calibration_test tests/om_power_calibration_test.cpp)
+target_include_directories(om_power_calibration_test PRIVATE src/gui)
+target_compile_features(om_power_calibration_test PRIVATE cxx_std_17)
+add_test(NAME om_power_calibration_test COMMAND om_power_calibration_test)
+
+add_executable(om_power_statistics_test tests/om_power_statistics_test.cpp)
+target_include_directories(om_power_statistics_test PRIVATE src/gui)
+target_compile_features(om_power_statistics_test PRIVATE cxx_std_17)
+add_test(NAME om_power_statistics_test COMMAND om_power_statistics_test)
+
+add_executable(om_power_csv_test tests/om_power_csv_test.cpp)
+target_include_directories(om_power_csv_test PRIVATE src/gui)
+target_compile_features(om_power_csv_test PRIVATE cxx_std_17)
+add_test(NAME om_power_csv_test COMMAND om_power_csv_test)
+
+# OM Power: versioned meter configuration JSON round-trip and validation.
+add_executable(om_power_meter_configuration_test tests/om_power_meter_configuration_test.cpp)
+target_include_directories(om_power_meter_configuration_test PRIVATE src/gui)
+target_compile_features(om_power_meter_configuration_test PRIVATE cxx_std_17)
+target_link_libraries(om_power_meter_configuration_test PRIVATE Qt6::Core)
+add_test(NAME om_power_meter_configuration_test COMMAND om_power_meter_configuration_test)

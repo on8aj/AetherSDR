@@ -89,6 +89,8 @@ static int runTcpSimulator(QApplication& app)
     connection.setAutoReconnect(false);
     AetherSDR::OmPowerApplet widget;
     widget.setWindowTitle(QStringLiteral("OM Power - TCP SIMULATOR ONLY"));
+    QObject::connect(&connection, &Connection::powerSampleReceived,
+                     &widget, &AetherSDR::OmPowerApplet::recordPowerSample);
     QWidget controls;
     controls.setWindowTitle(QStringLiteral("Local simulated amplifier - NO HARDWARE"));
     auto* layout = new QVBoxLayout(&controls);
@@ -106,6 +108,15 @@ static int runTcpSimulator(QApplication& app)
     history->setMaximumBlockCount(200);
     layout->addWidget(endpoint);
     layout->addWidget(radio);
+    auto* rawSlider = new QSlider(Qt::Horizontal, &controls);
+    rawSlider->setRange(0, 127);
+    rawSlider->setAccessibleName(QStringLiteral("Simulated output RAW"));
+    auto* rawLabel = new QLabel(QStringLiteral("Simulated RAW: 0 / 127"), &controls);
+    layout->addWidget(rawLabel);
+    layout->addWidget(rawSlider);
+    QObject::connect(rawSlider, &QSlider::valueChanged, &controls, [rawLabel](int raw) {
+        rawLabel->setText(QStringLiteral("Simulated RAW: %1 / 127").arg(raw));
+    });
     layout->addWidget(armButton);
     layout->addWidget(permitStatus);
     layout->addWidget(injectFault);
@@ -145,7 +156,7 @@ static int runTcpSimulator(QApplication& app)
         if (!peer || peer->state() != QAbstractSocket::ConnectedState || silence || !mode) return;
         if (mode == 'W' && warmup.isValid() && warmup.elapsed() >= 1500) mode = 'S';
         QByteArray telemetry;
-        telemetry.append(char(0x80));
+        telemetry.append(char(0x80 + (mode == 'O' ? rawSlider->value() : 0)));
         telemetry.append(mode);
         telemetry.append(fault ? '1' : '0');
         peer->write(telemetry);
@@ -351,10 +362,10 @@ int main(int argc, char** argv)
     QObject::connect(&timer, &QTimer::timeout, &widget, [&] {
         using K = AetherSDR::OmPower::EventKind;
         switch (phase++ % 5) {
-        case 0: widget.setSnapshot(true, 64, K::Operate, true, false); widget.setDrivePower(25.0); break;
-        case 1: widget.setSnapshot(true, 72, K::Operate, false, false); widget.setDrivePower(30.0); break;
-        case 2: widget.setSnapshot(true, 0, K::StandbyReady, true, false); widget.setDrivePower(0.0); break;
-        case 3: widget.setSnapshot(true, 0, K::FatalFault, true, true); widget.setDrivePower(0.0); break;
+        case 0: widget.recordPowerSample(64); widget.setSnapshot(true, 64, K::Operate, true, false); widget.setDrivePower(25.0); break;
+        case 1: widget.recordPowerSample(72); widget.setSnapshot(true, 72, K::Operate, false, false); widget.setDrivePower(30.0); break;
+        case 2: widget.recordPowerSample(0); widget.setSnapshot(true, 0, K::StandbyReady, true, false); widget.setDrivePower(0.0); break;
+        case 3: widget.recordPowerSample(0); widget.setSnapshot(true, 0, K::FatalFault, true, true); widget.setDrivePower(0.0); break;
         default: widget.setSnapshot(false, {}, {}, false, true); widget.setDrivePower({}); break;
         }
     });
@@ -380,6 +391,7 @@ int main(int argc, char** argv)
     QObject::connect(clearButton, &QPushButton::clicked, &controls, [&] { widget.setCommandStatus(QString(), false); widget.setCommandAcknowledgement(false, false); });
     auto applyRaw = [&](int raw) {
         label->setText(QStringLiteral("RAW: %1 / 127").arg(raw));
+        widget.recordPowerSample(raw);
         widget.setSnapshot(true, raw, AetherSDR::OmPower::EventKind::Operate, true, false);
         widget.setDrivePower(25.0);
     };

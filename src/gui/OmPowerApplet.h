@@ -6,6 +6,10 @@
 #include <optional>
 #include <array>
 #include <QTimer>
+#include <QElapsedTimer>
+#include "OmPowerStatistics.h"
+#include "OmPowerCalibration.h"
+#include <QString>
 
 class QLabel;
 class QPushButton;
@@ -23,6 +27,11 @@ public:
                      std::optional<OmPower::EventKind> mode,
                      bool modeFresh, bool faultLatched);
     void setDrivePower(std::optional<double> watts);
+    void recordPowerSample(int raw);
+    QString meterConfiguration() const;
+    bool restoreMeterConfiguration(const QString& json);
+    void reportMeterConfigurationSaveFailure();
+    Q_SIGNAL void meterConfigurationChanged();
     void setRadioSafety(const QString& text, int state);
     void setCommandStatus(const QString& text, bool timedOut);
     void setCommandAcknowledgement(bool visible, bool enabled);
@@ -51,5 +60,23 @@ private:
     bool m_faultBlink = false;
     bool m_faultLatched = false;
     void updateFaultButton();
+    void applyOutputScale();
+    void renderOutput(std::optional<int> raw);
+    std::optional<int> m_liveRaw;
+    int m_amplifierModel{3500};
+    QLabel* m_rawText{};
+    std::array<QLabel*, 4> m_stats{};
+    QElapsedTimer m_sampleClock;
+    OmPowerStatistics m_statistics;
+    int m_avgWindowMs{3000};
+    int m_peakWindowMs{3000};
+    void refreshStatistics();
+    void showMeterSettings();
+    OmPowerCalibration::Points m_points3500 = OmPowerCalibration::defaults(3500);
+    OmPowerCalibration::Points m_points2500;
+    bool m_meterConfigWritable{true};
+    const OmPowerCalibration::Points& activePoints() const {
+        return m_amplifierModel == 3500 ? m_points3500 : m_points2500;
+    }
 };
 } // namespace AetherSDR
